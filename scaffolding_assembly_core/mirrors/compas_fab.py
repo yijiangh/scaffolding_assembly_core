@@ -6,6 +6,7 @@ by our id), built without visual shapes. Other robots are parked far away while 
 are unknown (`parked`). `sync` rebuilds the cell (~2 s) only when a model, body id or geometry
 object changed. `collisions` is compas_fab's own check plus tool against tool (CC.6, `tool_pairs`); `search_check`
 is a fast copy of both for searches. `lend` hands the planner, CC.6 included, to other code, such as tamp.
+The planner keeps a `light_copy` of each state it is given, not compas_fab's deep copy (`with_light_copy`).
 `set_gui(True)` shows the world in PyBullet's own window (one per process) for debugging.
 
 - ! One thread only: create, sync, query and lend a mirror on the same thread.
@@ -80,7 +81,7 @@ class CompasFabMirror:
             self.close()
         #: Whether PyBullet's own window shows this world.
         self.client, self.gui = client, gui
-        self.planner = with_tool_pairs(PyBulletPlanner(self.client))
+        self.planner = with_light_copy(with_tool_pairs(PyBulletPlanner(self.client)))
         #: The state as last synced (None before the first sync).
         self.state: RobotCellState | None = None
         #: Other robots in the scene but parked at the last sync, because their base or joints are unknown.
@@ -155,7 +156,8 @@ class CompasFabMirror:
         - ! The borrower may leave the world in any state: the mirror counts as changed, and the next `sync` writes
           the full state (and rebuilds the cell if the borrower set its own). Build a `search_check` after it.
         - ! One pybullet_planning user at a time in the whole process (`pp_client`).
-        - * Its `check_collision` adds CC.6 (`with_tool_pairs`), also when compas_fab's own IK and planners call it.
+        - * Its `check_collision` adds CC.6 (`with_tool_pairs`) and it keeps a light copy of each state
+          (`with_light_copy`), also when compas_fab's own IK and planners call it.
 
         Yields:
             PyBulletPlanner: The planner, its cell and state as of the last `sync`.
@@ -329,6 +331,71 @@ def with_tool_pairs(planner: PyBulletPlanner) -> PyBulletPlanner:
         PyBulletPlanner: The same planner.
     """
     planner.check_collision = MethodType(_check_collision_with_tool_pairs, planner)
+    return planner
+
+
+# --- --- --- --- --- STATES HANDED TO COMPAS_FAB --- --- --- --- ---
+
+def _fresh(value: object) -> object:
+    """A list or a configuration copied; anything else (a Frame, a name, a flag) as it is."""
+    if isinstance(value, list):
+        return list(value)
+    return value.copy() if isinstance(value, Configuration) else value
+
+
+def light_copy(state: RobotCellState) -> RobotCellState:
+    """A copy of a state that shares only its Frame objects with it.
+
+    * Why ours: compas_fab's `copy` also copies every frame (11 ms for 175 bodies, 0.2 ms here).
+
+    Args:
+        state: The state to copy. It is not modified.
+
+    Returns:
+        RobotCellState: A new state with its own configurations, tool and body states and their lists.
+            ! Never edit one of its Frames in place: put a new Frame.
+    """
+    tools, bodies = ({name: type(part).__from_data__({key: _fresh(value) for key, value in part.__data__.items()})
+                      for name, part in parts.items()} for parts in (state.tool_states, state.rigid_body_states))
+    return RobotCellState(state.robot_base_frame, _fresh(state.robot_configuration), tools, bodies)
+
+
+class _Handed(RobotCellState):
+    """A state as compas_fab is handed it: compas_fab copies what it is given, and this one's copy is light."""
+
+    def copy(self) -> RobotCellState:
+        """A `light_copy`, as a plain state, so the state compas_fab keeps has compas_fab's own `copy` again."""
+        return light_copy(self)
+
+
+def _set_robot_cell_state_light(planner: PyBulletPlanner, state: RobotCellState) -> None:
+    """compas_fab's `set_robot_cell_state`, keeping a `light_copy` of the state in place of a deep copy.
+
+    Args:
+        planner: The planner whose world to pose.
+        state: The state to pose it at. It is not modified, and what the client keeps shares only Frames with it.
+    """
+    # ! The class's method, never `planner.set_robot_cell_state`: that is this function again.
+    PyBulletPlanner.set_robot_cell_state(planner, _Handed(state.robot_base_frame, state.robot_configuration,
+                                                          state.tool_states, state.rigid_body_states))
+
+
+def with_light_copy(planner: PyBulletPlanner) -> PyBulletPlanner:
+    """Make this planner keep a `light_copy` of every state it is set to, in place of compas_fab's deep copy.
+
+    The deep copy is most of the time of one check on a real cell.
+
+    * Bound on this one object: compas_fab's `check_collision`, IK and planners set the state on the planner, so
+      those sets and a borrower's (`CompasFabMirror.lend`) gain too. The copies compas_fab makes elsewhere stay
+      (one per IK call, one per check of attached objects only).
+
+    Args:
+        planner: The planner to change.
+
+    Returns:
+        PyBulletPlanner: The same planner.
+    """
+    planner.set_robot_cell_state = MethodType(_set_robot_cell_state_light, planner)
     return planner
 
 
